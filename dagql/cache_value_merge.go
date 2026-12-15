@@ -3387,6 +3387,9 @@ func (c *Cache) applyMergedIdentitiesLocked(ctx context.Context, commit *valueMe
 			continue
 		}
 		c.mergeSenderHoldingLocked(ctx, cloudState, commit, row, change)
+		if !row.expired && !row.keptExpired {
+			c.keepMergedReadsLocked(row.res, commit.prep.reads[row.ordinal])
+		}
 	}
 	for _, merged := range commit.prep.calls {
 		res, value, ok := c.mergedCallValueLocked(commit, merged)
@@ -3419,7 +3422,7 @@ func (c *Cache) applyMergedIdentitiesLocked(ctx context.Context, commit *valueMe
 			}
 		}
 		c.teachCallIdentityLocked(ctx, res, merged.id)
-		if merged.read != nil {
+		if merged.read != nil && !c.blobBacked {
 			c.indexMergedReadLocked(ctx, res, merged.read, false)
 		}
 	}
