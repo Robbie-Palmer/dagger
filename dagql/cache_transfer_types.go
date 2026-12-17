@@ -411,7 +411,10 @@ type ImportedValue struct {
 // handle, never the lines (core.ModuleSource.UserDefaults).
 // 15: an entry carries the reads of the calls that made it, and a call those
 // it read (TransferredValue.Reads, TransferredCall.Reads).
-const ValueBundleVersion = 15
+// 16: a list a module returns carries its items inline, with no row for each
+// item. A bundle of version 15 or older may carry the items of the wrong
+// positions at the second level of a list of lists, so it is not merged.
+const ValueBundleVersion = 16
 
 // PersistedTransferCodec operates only on encoded copies, without resolving
 // schemas, operations, result references or storage.
