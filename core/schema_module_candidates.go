@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/dagger/dagger/dagql"
@@ -94,29 +95,116 @@ func (q *Query) ProcessModuleContext(ctx context.Context, mod dagql.ObjectResult
 	if err != nil {
 		return mod, fmt.Errorf("process module context: %w", err)
 	}
-	clientMetadata, err := engine.ClientMetadataFromContext(ctx)
-	if err != nil {
-		return mod, fmt.Errorf("process module context: %w", err)
-	}
-	dag, err := CurrentDagqlServer(ctx)
-	if err != nil {
-		return mod, fmt.Errorf("process module context: %w", err)
-	}
 	installed, err := q.installedSchemaModuleCandidates(ctx, cache)
 	if err != nil {
 		return mod, fmt.Errorf("process module context: %w", err)
 	}
-	id, err := cache.PersistedResultID(mod)
+	own, err := loadModuleForCandidates(ctx, cache, mod, installed)
 	if err != nil {
 		return mod, fmt.Errorf("process module context: %w", err)
 	}
-	res, err := cache.LoadResultByResultIDForSchema(ctx, clientMetadata.SessionID, dag, id, installed)
+	return own, nil
+}
+
+// loadModuleForCandidates loads mod's recorded result as the first of
+// candidates whose implementation-scoped copy is the same module, or as
+// recorded when none is.
+func loadModuleForCandidates(ctx context.Context, cache *dagql.Cache, mod dagql.ObjectResult[*Module], candidates []dagql.SchemaModuleCandidate) (dagql.ObjectResult[*Module], error) {
+	clientMetadata, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil {
-		return mod, fmt.Errorf("process module context %q: %w", mod.Self().Name(), err)
+		return mod, err
+	}
+	dag, err := CurrentDagqlServer(ctx)
+	if err != nil {
+		return mod, err
+	}
+	id, err := cache.PersistedResultID(mod)
+	if err != nil {
+		return mod, err
+	}
+	res, err := cache.LoadResultByResultIDForSchema(ctx, clientMetadata.SessionID, dag, id, candidates)
+	if err != nil {
+		return mod, fmt.Errorf("module %q: %w", mod.Self().Name(), err)
 	}
 	own, ok := res.(dagql.ObjectResult[*Module])
 	if !ok {
-		return mod, fmt.Errorf("process module context: result %d is %T, not a module", id, res)
+		return mod, fmt.Errorf("result %d is %T, not a module", id, res)
 	}
 	return own, nil
+}
+
+// HostModule returns the module whose source this engine can read for mod:
+// mod itself, or, when mod's local source arrived from another engine and is
+// foreign, this client's own copy of the same module, loaded from its own
+// host. That is the module the client runs as, when it is the same module, else
+// the copy it has installed, matched as ProcessModuleContext matches them for a
+// process. A foreign module the client neither runs as nor has installed has
+// no readable copy, and HostModule says so rather than returning it.
+func (q *Query) HostModule(ctx context.Context, mod dagql.ObjectResult[*Module]) (dagql.ObjectResult[*Module], error) {
+	if !hasForeignLocalSource(mod) {
+		return mod, nil
+	}
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return mod, fmt.Errorf("host module: %w", err)
+	}
+	var candidates []dagql.SchemaModuleCandidate
+	var currentErr error
+	current, err := q.CurrentModule(ctx)
+	switch {
+	case errors.Is(err, ErrNoCurrentModule), errors.Is(err, ErrNoCurrentFunctionCall):
+	case err != nil:
+		return mod, fmt.Errorf("host module: current module: %w", err)
+	case current.Self() != nil && !hasForeignLocalSource(current):
+		// The running module is one candidate among several: when it
+		// cannot be offered, an installed copy may still match, and the
+		// reason is reported only if none does.
+		candidate, err := moduleCandidate(ctx, cache, current)
+		if err != nil {
+			currentErr = fmt.Errorf("current module %q: %w", current.Self().Name(), err)
+		} else {
+			candidates = append(candidates, candidate)
+		}
+	}
+	installed, err := q.installedSchemaModuleCandidates(ctx, cache)
+	if err != nil {
+		return mod, fmt.Errorf("host module: %w", err)
+	}
+	own, err := loadModuleForCandidates(ctx, cache, mod, append(candidates, installed...))
+	if err != nil {
+		return mod, fmt.Errorf("host module: %w", err)
+	}
+	if hasForeignLocalSource(own) {
+		return mod, errors.Join(
+			fmt.Errorf("%w: module %q is neither run nor installed by this client, so no copy of it reads its source here", ErrForeignModuleContext, mod.Self().Name()),
+			currentErr,
+		)
+	}
+	return own, nil
+}
+
+// moduleCandidate is mod as a schema module candidate: its own result and its
+// implementation-scoped copy's.
+func moduleCandidate(ctx context.Context, cache *dagql.Cache, mod dagql.ObjectResult[*Module]) (dagql.SchemaModuleCandidate, error) {
+	id, err := cache.PersistedResultID(mod)
+	if err != nil {
+		return dagql.SchemaModuleCandidate{}, err
+	}
+	scoped, err := ImplementationScopedModule(ctx, mod)
+	if err != nil {
+		return dagql.SchemaModuleCandidate{}, err
+	}
+	scopedID, err := cache.PersistedResultID(scoped)
+	if err != nil {
+		return dagql.SchemaModuleCandidate{}, err
+	}
+	return dagql.SchemaModuleCandidate{ModuleResultID: id, ScopedResultID: scopedID}, nil
+}
+
+func hasForeignLocalSource(mod dagql.ObjectResult[*Module]) bool {
+	if mod.Self() == nil || !mod.Self().Source.Valid {
+		return false
+	}
+	src := mod.Self().Source.Value.Self()
+	return src != nil && src.Kind == ModuleSourceKindLocal && src.Local != nil && src.Local.Foreign
 }

@@ -14,11 +14,23 @@ import (
 
 type installedPreferenceServer struct {
 	*persistedFamiliesTestQueryServer
-	served *SchemaBuilder
+	served     *SchemaBuilder
+	current    dagql.ObjectResult[*Module]
+	currentErr error
 }
 
 func (s *installedPreferenceServer) CurrentServedDeps(context.Context) (*SchemaBuilder, error) {
 	return s.served, nil
+}
+
+func (s *installedPreferenceServer) CurrentModule(context.Context) (dagql.ObjectResult[*Module], error) {
+	if s.currentErr != nil {
+		return s.current, s.currentErr
+	}
+	if s.current.Self() == nil {
+		return s.current, ErrNoCurrentModule
+	}
+	return s.current, nil
 }
 func installPreferenceScope(t *testing.T, srv *dagql.Server) {
 	t.Helper()
@@ -186,4 +198,121 @@ func TestModDepsForCallResolvesInstalledOnlyWhenNeeded(t *testing.T) {
 	})
 	require.ErrorContains(t, err, sentinel.Error())
 	require.NotZero(t, resolved.Load())
+}
+
+func TestHostModuleReplacesForeignImport(t *testing.T) {
+	a := newPersistedFamiliesTestEnv(t, "a")
+	actx, ac, asrv := a.open(t)
+	installPreferenceScope(t, asrv)
+	scoped, err := ImplementationScopedModule(actx, preferenceModule(t, a, actx, ac, asrv, "producer", "probe"))
+	require.NoError(t, err)
+	var bundle dagql.ValueBundle
+	require.NoError(t, ac.WithExportedValues(actx, dagql.ValueSelection{Roots: []dagql.AnyResult{scoped}}, config.RefConfig{}, func(_ context.Context, v *dagql.ExportedValues) error { bundle = v.Bundle; return nil }))
+
+	b := newPersistedFamiliesTestEnv(t, "b")
+	ctx, cache, srv := b.open(t)
+	installPreferenceScope(t, srv)
+	query, err := CurrentQuery(ctx)
+	require.NoError(t, err)
+	facade := &installedPreferenceServer{persistedFamiliesTestQueryServer: query.Server.(*persistedFamiliesTestQueryServer)}
+	query.Server = facade
+	installed := preferenceModule(t, b, ctx, cache, srv, "consumer", "probe")
+	facade.served = NewSchemaBuilder(query, []Mod{NewUserMod(installed)})
+	merged, err := cache.MergeValues(ctx, dagql.CloudCacheID, bundle)
+	require.NoError(t, err)
+	loaded, err := cache.LoadResultByResultID(ctx, b.session, srv, merged.Imported()[0].ResultID)
+	require.NoError(t, err)
+	imported, ok := loaded.(dagql.ObjectResult[*Module])
+	require.True(t, ok)
+	_, err = imported.Self().Source.Value.Self().LocalContextDirectoryPath()
+	require.ErrorIs(t, err, ErrForeignModuleContext, "the producer's copy keeps a source this engine cannot read")
+
+	same, err := query.HostModule(ctx, installed)
+	require.NoError(t, err)
+	installedID, err := cache.PersistedResultID(installed)
+	require.NoError(t, err)
+	sameID, err := cache.PersistedResultID(same)
+	require.NoError(t, err)
+	require.Equal(t, installedID, sameID, "a module with a readable source is its own host module")
+
+	own, err := query.HostModule(ctx, imported)
+	require.NoError(t, err)
+	ownID, err := cache.PersistedResultID(own)
+	require.NoError(t, err)
+	require.Equal(t, installedID, ownID)
+	path, err := own.Self().Source.Value.Self().LocalContextDirectoryPath()
+	require.NoError(t, err)
+	require.Equal(t, "/consumer", path)
+}
+
+func TestHostModuleRefusesForeignImportWithoutInstalledCopy(t *testing.T) {
+	a := newPersistedFamiliesTestEnv(t, "a")
+	actx, ac, asrv := a.open(t)
+	installPreferenceScope(t, asrv)
+	scoped, err := ImplementationScopedModule(actx, preferenceModule(t, a, actx, ac, asrv, "producer", "probe"))
+	require.NoError(t, err)
+	var bundle dagql.ValueBundle
+	require.NoError(t, ac.WithExportedValues(actx, dagql.ValueSelection{Roots: []dagql.AnyResult{scoped}}, config.RefConfig{}, func(_ context.Context, v *dagql.ExportedValues) error { bundle = v.Bundle; return nil }))
+
+	b := newPersistedFamiliesTestEnv(t, "b")
+	ctx, cache, srv := b.open(t)
+	installPreferenceScope(t, srv)
+	query, err := CurrentQuery(ctx)
+	require.NoError(t, err)
+	facade := &installedPreferenceServer{persistedFamiliesTestQueryServer: query.Server.(*persistedFamiliesTestQueryServer)}
+	query.Server = facade
+	facade.served = NewSchemaBuilder(query, nil)
+	merged, err := cache.MergeValues(ctx, dagql.CloudCacheID, bundle)
+	require.NoError(t, err)
+	loaded, err := cache.LoadResultByResultID(ctx, b.session, srv, merged.Imported()[0].ResultID)
+	require.NoError(t, err)
+	imported, ok := loaded.(dagql.ObjectResult[*Module])
+	require.True(t, ok)
+
+	_, err = query.HostModule(ctx, imported)
+	require.ErrorIs(t, err, ErrForeignModuleContext)
+	require.ErrorContains(t, err, `module "probe" is neither run nor installed by this client`)
+}
+
+func TestHostModuleUsesTheModuleTheClientRunsAs(t *testing.T) {
+	a := newPersistedFamiliesTestEnv(t, "a")
+	actx, ac, asrv := a.open(t)
+	installPreferenceScope(t, asrv)
+	scoped, err := ImplementationScopedModule(actx, preferenceModule(t, a, actx, ac, asrv, "producer", "probe"))
+	require.NoError(t, err)
+	var bundle dagql.ValueBundle
+	require.NoError(t, ac.WithExportedValues(actx, dagql.ValueSelection{Roots: []dagql.AnyResult{scoped}}, config.RefConfig{}, func(_ context.Context, v *dagql.ExportedValues) error { bundle = v.Bundle; return nil }))
+
+	b := newPersistedFamiliesTestEnv(t, "b")
+	ctx, cache, srv := b.open(t)
+	installPreferenceScope(t, srv)
+	query, err := CurrentQuery(ctx)
+	require.NoError(t, err)
+	facade := &installedPreferenceServer{persistedFamiliesTestQueryServer: query.Server.(*persistedFamiliesTestQueryServer)}
+	query.Server = facade
+	facade.served = NewSchemaBuilder(query, nil)
+	facade.current = preferenceModule(t, b, ctx, cache, srv, "consumer", "probe")
+	merged, err := cache.MergeValues(ctx, dagql.CloudCacheID, bundle)
+	require.NoError(t, err)
+	loaded, err := cache.LoadResultByResultID(ctx, b.session, srv, merged.Imported()[0].ResultID)
+	require.NoError(t, err)
+	imported, ok := loaded.(dagql.ObjectResult[*Module])
+	require.True(t, ok)
+
+	own, err := query.HostModule(ctx, imported)
+	require.NoError(t, err, "a client that runs as the module reads it without having installed it")
+	currentID, err := cache.PersistedResultID(facade.current)
+	require.NoError(t, err)
+	ownID, err := cache.PersistedResultID(own)
+	require.NoError(t, err)
+	require.Equal(t, currentID, ownID)
+
+	facade.current = preferenceModule(t, b, ctx, cache, srv, "other", "another")
+	_, err = query.HostModule(ctx, imported)
+	require.ErrorIs(t, err, ErrForeignModuleContext, "a different module the client runs as does not stand in")
+
+	lookupFailed := errors.New("current module lookup failed")
+	facade.currentErr = lookupFailed
+	_, err = query.HostModule(ctx, imported)
+	require.ErrorIs(t, err, lookupFailed, "a failing current module lookup is reported, not taken for a non-module client")
 }

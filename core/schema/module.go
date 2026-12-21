@@ -3176,7 +3176,11 @@ func (s *moduleSchema) currentModuleGeneratedContextDirectory(
 	mod dagql.ObjectResult[*core.CurrentModule],
 	args struct{},
 ) (inst dagql.Result[*core.Directory], err error) {
-	generatedDiff, err := s.currentModuleGeneratedDiff(ctx, mod)
+	hostMod, err := currentModuleOnHost(ctx, mod)
+	if err != nil {
+		return inst, err
+	}
+	generatedDiff, err := s.currentModuleGeneratedDiff(ctx, hostMod)
 	if err != nil {
 		return inst, err
 	}
@@ -3190,9 +3194,9 @@ func (s *moduleSchema) currentModuleGeneratedContextDirectory(
 // dependencies, credentials that the runtime caller does not necessarily hold.
 func (s *moduleSchema) currentModuleGeneratedDiff(
 	ctx context.Context,
-	mod dagql.ObjectResult[*core.CurrentModule],
+	hostMod dagql.ObjectResult[*core.Module],
 ) (res dagql.ObjectResult[*core.Directory], err error) {
-	curMod := mod.Self().Module.Self()
+	curMod := hostMod.Self()
 	curSrc := curMod.Source.Value
 	if curSrc.Self() == nil {
 		return res, errors.New("invalid unset current module source")
@@ -3213,7 +3217,11 @@ func (s *moduleSchema) currentModuleContextDirectory(
 	curMod dagql.ObjectResult[*core.CurrentModule],
 	args struct{},
 ) (inst dagql.Result[*core.Directory], err error) {
-	err = s.selectCurrentModuleGeneratedContext(ctx, curMod, &inst)
+	hostMod, err := currentModuleOnHost(ctx, curMod)
+	if err != nil {
+		return inst, err
+	}
+	err = s.selectCurrentModuleGeneratedContext(ctx, hostMod, &inst)
 	if err != nil {
 		return inst, fmt.Errorf("failed to get context directory: %w", err)
 	}
@@ -3225,11 +3233,15 @@ func (s *moduleSchema) currentModuleSource(
 	curMod dagql.ObjectResult[*core.CurrentModule],
 	args struct{},
 ) (inst dagql.Result[*core.Directory], err error) {
-	srcSubpath, err := s.currentModuleSourceSubpath(ctx, curMod.Self(), struct{}{})
+	hostMod, err := currentModuleOnHost(ctx, curMod)
 	if err != nil {
 		return inst, err
 	}
-	err = s.selectCurrentModuleGeneratedContext(ctx, curMod, &inst,
+	srcSubpath, err := moduleSourceSubpath(hostMod.Self())
+	if err != nil {
+		return inst, err
+	}
+	err = s.selectCurrentModuleGeneratedContext(ctx, hostMod, &inst,
 		dagql.Selector{
 			Field: "directory",
 			Args: []dagql.NamedInput{
@@ -3248,7 +3260,12 @@ func (s *moduleSchema) currentModuleSourceSubpath(
 	curMod *core.CurrentModule,
 	args struct{},
 ) (string, error) {
-	curSrc := curMod.Module.Self().Source.Value
+	return moduleSourceSubpath(curMod.Module.Self())
+}
+
+// moduleSourceSubpath returns the path of mod's source within its context.
+func moduleSourceSubpath(mod *core.Module) (string, error) {
+	curSrc := mod.Source.Value
 	if curSrc.Self() == nil {
 		return "", errors.New("invalid unset current module source")
 	}
@@ -3258,11 +3275,31 @@ func (s *moduleSchema) currentModuleSourceSubpath(
 	return curSrc.Self().SourceSubpath, nil
 }
 
+// currentModuleOnHost returns the module whose source a current module's
+// context reads. A current module is keyed on its implementation-scoped copy,
+// which is shared by content and keeps its first loader's source, so a copy
+// that arrived from another engine is read through the caller's own installed
+// module instead.
+func currentModuleOnHost(
+	ctx context.Context,
+	curMod dagql.ObjectResult[*core.CurrentModule],
+) (dagql.ObjectResult[*core.Module], error) {
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return curMod.Self().Module, fmt.Errorf("current module on host: %w", err)
+	}
+	own, err := query.HostModule(ctx, curMod.Self().Module)
+	if err != nil {
+		return curMod.Self().Module, fmt.Errorf("current module on host: %w", err)
+	}
+	return own, nil
+}
+
 // selectCurrentModuleGeneratedContext applies sels to the module's context
 // directory with its generated files on top.
 func (s *moduleSchema) selectCurrentModuleGeneratedContext(
 	ctx context.Context,
-	curMod dagql.ObjectResult[*core.CurrentModule],
+	hostMod dagql.ObjectResult[*core.Module],
 	dest any,
 	sels ...dagql.Selector,
 ) error {
@@ -3271,12 +3308,12 @@ func (s *moduleSchema) selectCurrentModuleGeneratedContext(
 		return fmt.Errorf("failed to get dag server: %w", err)
 	}
 
-	curSrc := curMod.Self().Module.Self().Source.Value
+	curSrc := hostMod.Self().Source.Value
 	if curSrc.Self() == nil {
 		return errors.New("invalid unset current module source")
 	}
 
-	generatedDiff, err := s.currentModuleGeneratedDiff(ctx, curMod)
+	generatedDiff, err := s.currentModuleGeneratedDiff(ctx, hostMod)
 	if err != nil {
 		return fmt.Errorf("failed to get generated context directory: %w", err)
 	}
