@@ -21,8 +21,9 @@ import (
 // GitCLI carries config to pass to the git cli to make running multiple
 // commands less repetitive.
 type GitCLI struct {
-	git  string
-	exec func(context.Context, *exec.Cmd) error
+	git     string
+	exec    func(context.Context, *exec.Cmd) error
+	observe func(context.Context, *exec.Cmd) func(error)
 
 	args    []string
 	dir     string
@@ -56,6 +57,17 @@ func WithGitBinary(path string) Option {
 func WithExec(exec func(context.Context, *exec.Cmd) error) Option {
 	return func(b *GitCLI) {
 		b.exec = exec
+	}
+}
+
+// WithObserver calls observe with each command before it runs, and the
+// function it returns, if any, with the command's error once the command has
+// returned, with the command's ProcessState set if it started. It watches the
+// command and changes nothing about how it runs: the command is made, run and
+// cancelled as it is without an observer.
+func WithObserver(observe func(context.Context, *exec.Cmd) (done func(error))) Option {
+	return func(b *GitCLI) {
+		b.observe = observe
 	}
 }
 
@@ -331,6 +343,10 @@ func (cli *GitCLI) RunWithStdin(ctx context.Context, stdin io.Reader, args ...st
 
 	finishNetwork := enginetelemetry.PrepareCommandNetwork(ctx, cmd)
 	defer finishNetwork()
+	var done func(error)
+	if cli.observe != nil {
+		done = cli.observe(ctx, cmd)
+	}
 	var err error
 	if cli.exec != nil {
 		// remote git commands spawn helper processes that inherit FDs and don't
@@ -338,6 +354,9 @@ func (cli *GitCLI) RunWithStdin(ctx context.Context, stdin io.Reader, args ...st
 		err = cli.exec(ctx, cmd)
 	} else {
 		err = cmd.Run()
+	}
+	if done != nil {
+		done(err)
 	}
 
 	if err != nil {

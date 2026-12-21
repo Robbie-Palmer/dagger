@@ -8658,9 +8658,10 @@ func (c *Cache) getOrInitCallInner(
 		}
 		oc.err = err
 		oc.val = val
-		execOp.EndWithResult(profErrOutcome(err), profResultID(val))
 		EndProfSpan(execSpan, &err)
 
+		// The execution's op ends once the callback has taken and let go of
+		// callsMu, so that a wait for it is within the op it names.
 		wcprof.Lock(oc.sharedWorkCtx, &c.callsMu, callsMuIdent)
 		oc.fnDone = true
 		noWaiters := oc.waiters == 0
@@ -8672,6 +8673,7 @@ func (c *Cache) getOrInitCallInner(
 			c.retireOngoingCallLocked(oc)
 		}
 		c.callsMu.Unlock()
+		execOp.EndWithResult(profErrOutcome(err), profResultID(val))
 		if err != nil {
 			// A successful callback's outcome is its publication's, logged
 			// there.
@@ -8994,15 +8996,10 @@ func (c *Cache) wait(
 		if oc.initCompletedResultErr == nil {
 			c.finishReadWork(pubCtx, oc)
 		}
-		if pubOp != nil {
-			var resID uint64
-			if oc.res != nil {
-				resID = uint64(oc.res.id)
-			}
-			pubOp.EndWithResult(profErrOutcome(oc.initCompletedResultErr), resID)
-		}
 		EndProfSpan(pubSpan, &oc.initCompletedResultErr)
 		oc.pubSpan = nil
+		// The publication's op ends once it has taken and let go of
+		// callsMu, so that a wait for it is within the op it names.
 		wcprof.Lock(pubCtx, &c.callsMu, callsMuIdent)
 		oc.needsPersistedEdge = oc.initCompletedResultErr == nil &&
 			oc.res != nil &&
@@ -9016,6 +9013,13 @@ func (c *Cache) wait(
 		oc.producerClosed = oc.initCompletedResultErr != nil && oc.clientScopeLease.SessionClosed()
 		c.retireOngoingCallLocked(oc)
 		c.callsMu.Unlock()
+		if pubOp != nil {
+			var resID uint64
+			if oc.res != nil {
+				resID = uint64(oc.res.id)
+			}
+			pubOp.EndWithResult(profErrOutcome(oc.initCompletedResultErr), resID)
+		}
 		logProducerRemovedOutcome(oc.sharedWorkCtx, "call", oc.callConcurrencyKeys.callKey, oc.initCompletedResultErr)
 	})
 	if oc.initCompletedResultErr != nil {
@@ -9089,7 +9093,7 @@ func (c *Cache) wait(
 	if c.testBeforeWaiterLeave != nil {
 		c.testBeforeWaiterLeave()
 	}
-	c.callsMu.Lock()
+	wcprof.Lock(ctx, &c.callsMu, callsMuIdent)
 	oc.waiters--
 	lastWaiter := oc.waiters == 0
 	c.callsMu.Unlock()
