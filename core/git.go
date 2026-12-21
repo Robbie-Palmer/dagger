@@ -25,6 +25,7 @@ import (
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/wcprof"
 )
 
 type GitRepository struct {
@@ -404,7 +405,7 @@ func NewGitRepository(ctx context.Context, backend GitRepositoryBackend) (*GitRe
 // than one already observed. Refs resolved earlier are unaffected; they hold
 // their own commits.
 func (repo *GitRepository) LoadRemote(ctx context.Context) (*gitutil.Remote, error) {
-	repo.remoteMu.Lock()
+	wcprof.Lock(ctx, &repo.remoteMu, gitRepositoryRemoteMuIdent)
 	defer repo.remoteMu.Unlock()
 
 	var session string
@@ -416,8 +417,10 @@ func (repo *GitRepository) LoadRemote(ctx context.Context) (*gitutil.Remote, err
 	}
 	live := isRemote && liveGitRemoteFromContext(ctx) != nil
 	if !live && repo.Remote != nil && (repo.Remote.Refs != nil || repo.Remote.Symrefs != nil) && repo.remoteSession == session {
+		wcprof.Fact(ctx, 0, factRemoteCached, 0)
 		return repo.Remote, nil
 	}
+	wcprof.Fact(ctx, 0, listRemoteFact(live, repo.Remote, repo.remoteSession, session), 0)
 
 	var head *gitutil.Ref
 	if repo.Remote != nil {
